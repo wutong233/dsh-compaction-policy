@@ -48,9 +48,14 @@ export const ENTRY_ID = 'compaction-policy';
 
 /** Default policy applied to every preset's existing `compaction-basic` entry. */
 const DEFAULT_POLICY = {
+  // Two policy sets split at one window boundary: models below it keep the
+  // shipped numbers, models at or above it take the `Large` pair.
+  splitAtTokens: 512000,
   thresholdRatio: 0.38,
+  thresholdRatioLarge: 0.38,
   headroomTokens: 65536,
   retainTokens: 140000,
+  retainTokensLarge: 140000,
   maxTokens: 24576,
   compactionRetries: 1,
   maxOverflowRetries: 1,
@@ -84,9 +89,12 @@ const live = { reasoningEffort: DEFAULT_SUMMARIZATION.reasoningEffort };
  * would not accept, so a bad form submission never reaches the patch.
  */
 const POLICY_FIELDS = {
+  splitAtTokens: { kind: 'integer', min: 1, max: 100_000_000 },
   thresholdRatio: { kind: 'ratio', min: 0.01, max: 1 },
+  thresholdRatioLarge: { kind: 'ratio', min: 0.01, max: 1 },
   headroomTokens: { kind: 'integer', min: 0, max: 10_000_000 },
   retainTokens: { kind: 'integer', min: 0, max: 10_000_000 },
+  retainTokensLarge: { kind: 'integer', min: 0, max: 10_000_000 },
   maxTokens: { kind: 'integer', min: 1, max: 1_000_000 },
   compactionRetries: { kind: 'integer', min: 0, max: 20 },
   maxOverflowRetries: { kind: 'integer', min: 0, max: 20 },
@@ -128,6 +136,206 @@ function webAppDir() {
   return undefined;
 }
 
+/**
+ * Keys `compaction-basic` itself accepts. The split boundary and the
+ * large-window pair are this plugin's vocabulary: writing them into a preset's
+ * `config` would make compaction-basic reject the whole preset on load.
+ */
+const COMPACTION_KEYS = new Set([
+  'thresholdRatio',
+  'headroomTokens',
+  'retainTokens',
+  'maxTokens',
+  'compactionRetries',
+  'maxOverflowRetries',
+  'auto',
+  'summarizationProvider',
+  'summarizationModel',
+]);
+
+/** The pair of compaction numbers that applies to one context window. */
+function policySetFor(policy, contextWindow) {
+  const large = contextWindow >= policy.splitAtTokens;
+  return large
+    ? { large, thresholdRatio: policy.thresholdRatioLarge, retainTokens: policy.retainTokensLarge }
+    : { large, thresholdRatio: policy.thresholdRatio, retainTokens: policy.retainTokens };
+}
+
+/**
+ * Concrete numbers for one routed model, clamped so compaction-basic's own
+ * load-time check (retain below the trigger) can never reject a preset.
+ * @param policy - resolved settings, both sets included.
+ * @param target - routed model with its adapter-declared window.
+ * @returns `{ ...set, threshold, retainTokens, clamped }`, or null when the
+ * window cannot hold the configured headroom at all.
+ */
+function planTargetPolicy(policy, target) {
+  const set = policySetFor(policy, target.contextWindow);
+  const reservedOutput =
+    Number.isInteger(target.maxTokens) && target.maxTokens > 0 ? target.maxTokens : 0;
+  const threshold = Math.floor(
+    Math.min(
+      target.contextWindow * set.thresholdRatio,
+      target.contextWindow - reservedOutput - policy.headroomTokens,
+    ),
+  );
+  if (threshold <= 0) return null;
+  const clamped = set.retainTokens >= threshold;
+  return {
+    ...set,
+    threshold,
+    retainTokens: clamped ? Math.max(0, threshold - 1) : set.retainTokens,
+    clamped,
+  };
+}
+
+/**
+ * Build the `modelPolicies` entries that carry both sets into every preset.
+ *
+ * A target stays on the top-level policy when it lands in the small set and
+ * needs no clamp, so a patch only grows for models that genuinely differ. A
+ * large-window target always gets its own entry, and a value that would trip
+ * the retention check is clamped to the window instead of failing a start.
+ * @param policy - resolved settings, including both sets.
+ * @param targets - routed models and their context windows.
+ * @returns `{ entries, warnings }`, entries ready for the preset `config`.
+ */
+function planModelPolicies(policy, targets) {
+  const entries = [];
+  const warnings = [];
+  const seen = new Set();
+  for (const target of targets ?? []) {
+    const key = target.provider + '\u0000' + target.model;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const plan = planTargetPolicy(policy, target);
+    if (plan === null) {
+      warnings.push(
+        target.provider + '/' + target.model + ': a ' + target.contextWindow +
+        '-token window leaves no room for ' + policy.headroomTokens +
+        ' headroom tokens; kept the shipped numbers',
+      );
+      continue;
+    }
+    if (plan.clamped) {
+      warnings.push(
+        target.provider + '/' + target.model + ': keep-recent reduced to ' + plan.retainTokens +
+        ' tokens (trigger ' + plan.threshold + ' of a ' + target.contextWindow + '-token window)',
+      );
+    }
+    if (!plan.large && plan.thresholdRatio === policy.thresholdRatio && plan.retainTokens === policy.retainTokens) {
+      continue;
+    }
+    entries.push({
+      provider: target.provider,
+      model: target.model,
+      thresholdRatio: plan.thresholdRatio,
+      retainTokens: plan.retainTokens,
+    });
+  }
+  return { entries, warnings };
+}
+
+/** Describe how each routed model lands, for the settings page. */
+function describeTargets(policy, targets) {
+  return (targets ?? []).map((target) => {
+    const plan = planTargetPolicy(policy, target);
+    return {
+      provider: target.provider,
+      model: target.model,
+      contextWindow: target.contextWindow,
+      band: target.contextWindow >= policy.splitAtTokens ? 'large' : 'small',
+      thresholdRatio: plan?.thresholdRatio,
+      retainTokens: plan?.retainTokens,
+      clamped: plan?.clamped === true,
+    };
+  });
+}
+
+/** Settle a promise, or resolve `undefined` once the deadline passes. */
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      setTimeout(resolve, ms, undefined);
+    }),
+  ]);
+}
+
+/**
+ * Ask the LLM registry for every routed model and its context window.
+ *
+ * The catalog alone does not carry the window, so each model is resolved
+ * individually. A provider that is offline, missing a key, or slow is skipped
+ * instead of blocking a start or a settings save.
+ * @param llm - the `llm` service, when this composition has one.
+ * @param timeoutMs - per-call ceiling.
+ * @returns `{ provider, model, contextWindow, maxTokens }[]`.
+ */
+async function collectTargets(llm, timeoutMs = 4000) {
+  const targets = [];
+  if (llm === undefined || llm === null || typeof llm.listProviders !== 'function') return targets;
+  let providers;
+  try {
+    providers = llm.listProviders();
+  } catch {
+    return targets;
+  }
+  for (const provider of providers ?? []) {
+    const id = provider?.id;
+    if (typeof id !== 'string' || id === '') continue;
+    let models;
+    try {
+      models = await withTimeout(Promise.resolve(llm.listModels(id)), timeoutMs);
+    } catch {
+      continue;
+    }
+    for (const model of models ?? []) {
+      const modelId = model?.id;
+      if (typeof modelId !== 'string' || modelId === '') continue;
+      try {
+        const info = await withTimeout(Promise.resolve(llm.resolveModelInfo(id, modelId)), timeoutMs);
+        const contextWindow = info?.context?.contextWindow;
+        if (!Number.isInteger(contextWindow) || contextWindow <= 0) continue;
+        targets.push({
+          provider: id,
+          model: modelId,
+          contextWindow,
+          maxTokens: info.defaultMaxTokens,
+        });
+      } catch {
+        // One unroutable model must not cost the rest of the catalog.
+      }
+    }
+  }
+  return targets;
+}
+
+/** Wait until a named service exists, or resolve `undefined` at the deadline. */
+function waitForService(ctx, name, timeoutMs = 3000) {
+  const present = typeof ctx.get === 'function' ? ctx.get(name) : undefined;
+  if (present !== undefined) return Promise.resolve(present);
+  if (typeof ctx.inject !== 'function') return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => finish(undefined), timeoutMs);
+    try {
+      ctx.inject([name], (scope) => {
+        finish(typeof scope.get === 'function' ? scope.get(name) : undefined);
+      });
+    } catch {
+      finish(undefined);
+    }
+  });
+}
+
 /** Render one policy value as a YAML scalar: numbers and booleans bare, text quoted. */
 function formatScalar(value) {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -143,7 +351,7 @@ function formatScalar(value) {
  * @param policy - Resolved policy fields to inject.
  * @returns Override YAML text, or undefined when the preset has no compaction group.
  */
-function buildOverride(shipped, policy) {
+function buildOverride(shipped, policy, modelPolicies = []) {
   const lines = shipped.split(/\r?\n/);
   const insertAt = lines.findIndex((line) => /^-\s+insert:\s*$/.test(line));
   if (insertAt < 0) throw new Error('shipped preset is not an `- insert:` patch');
@@ -165,15 +373,25 @@ function buildOverride(shipped, policy) {
     }
     out.push(pad + 'config:');
     for (const [key, value] of Object.entries(policy)) {
+      if (!COMPACTION_KEYS.has(key)) continue;
       if (value === undefined || value === '') continue;
       out.push(pad + '  ' + key + ': ' + formatScalar(value));
+    }
+    if (modelPolicies.length) {
+      out.push(pad + '  modelPolicies:');
+      for (const entry of modelPolicies) {
+        out.push(pad + '    - provider: ' + formatScalar(entry.provider));
+        out.push(pad + '      model: ' + formatScalar(entry.model));
+        out.push(pad + '      thresholdRatio: ' + formatScalar(entry.thresholdRatio));
+        out.push(pad + '      retainTokens: ' + formatScalar(entry.retainTokens));
+      }
     }
   }
   return out.join('\n');
 }
 
 /** Serialize the full managed region for the presets that have a compaction group. */
-function buildRegion(presets, policy, dir) {
+function buildRegion(presets, policy, dir, modelPolicies) {
   const blocks = [];
   const skipped = [];
   for (const preset of presets) {
@@ -182,7 +400,7 @@ function buildRegion(presets, policy, dir) {
       skipped.push(preset + ' (not shipped)');
       continue;
     }
-    const override = buildOverride(readFileSync(file, 'utf8'), policy);
+    const override = buildOverride(readFileSync(file, 'utf8'), policy, modelPolicies);
     if (override === undefined) {
       skipped.push(preset + ' (no compaction group)');
       continue;
@@ -228,15 +446,16 @@ function writeAtomic(file, content) {
  * @returns `{ changed, written, skipped, presets }`.
  */
 export async function sync(options) {
-  const { patchPath, presets = DEFAULT_PRESETS, policy = DEFAULT_POLICY, logger } = options ?? {};
+  const { patchPath, presets = DEFAULT_PRESETS, policy = DEFAULT_POLICY, targets = [], logger } = options ?? {};
   if (!patchPath) throw new Error('compaction-policy: patchPath is required');
   const dir = webAppDir();
   if (dir === undefined) throw new Error('compaction-policy: cannot locate @deepseek-ai/dsh-web-app presets');
   const resolved = { ...DEFAULT_POLICY, ...policy };
-  const { text, skipped } = buildRegion(presets, resolved, dir);
+  const { entries: modelPolicies, warnings } = planModelPolicies(resolved, targets);
+  const { text, skipped } = buildRegion(presets, resolved, dir, modelPolicies);
   if (text === undefined) {
     logger?.warn?.('compaction-policy: no shipped preset has a compaction group; nothing written');
-    return { changed: false, written: false, skipped, presets: [] };
+    return { changed: false, written: false, skipped, presets: [], modelPolicies: [], warnings };
   }
   if (skipped.length) logger?.info?.('compaction-policy: skipped ' + skipped.join(', '));
 
@@ -249,6 +468,8 @@ export async function sync(options) {
     written,
     skipped,
     presets: presets.filter((preset) => !skipped.some((entry) => entry.startsWith(preset + ' '))),
+    modelPolicies,
+    warnings,
   };
 }
 
@@ -603,7 +824,9 @@ function registerRoutes(scope) {
       }
       if (req.method === 'GET') {
         try {
-          send(200, { ok: true, ...readState(patchPath, yamlConfig(scope.get('configEditor'))) });
+          const state = readState(patchPath, yamlConfig(scope.get('configEditor')));
+          const targets = await collectTargets(await waitForService(scope, 'llm'));
+          send(200, { ok: true, ...state, targets: describeTargets(state.values, targets) });
         } catch (error) {
           send(500, { ok: false, error: String(error?.message ?? error) });
         }
@@ -617,10 +840,12 @@ function registerRoutes(scope) {
         const normalized = normalizeValues(await readJsonBody(req));
         let lastRun;
         try {
+          const targets = await collectTargets(await waitForService(scope, 'llm'));
           const result = await sync({
             patchPath,
             presets: normalized.presets ?? DEFAULT_PRESETS,
             policy: normalized.policy,
+            targets,
             logger: scope.logger,
           });
           lastRun = {
@@ -628,6 +853,7 @@ function registerRoutes(scope) {
             applied: result.presets,
             skipped: result.skipped,
             written: result.written,
+            warnings: result.warnings,
           };
         } catch (error) {
           lastRun = { at: new Date().toISOString(), applied: [], skipped: [], error: String(error?.message ?? error) };
@@ -636,7 +862,11 @@ function registerRoutes(scope) {
         // The stream hook reads the live copy, so the level a saved call should
         // already apply does not need a restart.
         live.reasoningEffort = normalized.summarization.reasoningEffort;
-        send(200, { ok: true, ...readState(patchPath, yamlConfig(scope.get('configEditor'))) });
+        send(200, {
+          ok: true,
+          ...readState(patchPath, yamlConfig(scope.get('configEditor'))),
+          targets: describeTargets(normalized.policy, targets),
+        });
       } catch (error) {
         send(400, { ok: false, error: String(error?.message ?? error) });
       }
@@ -656,8 +886,14 @@ export const __settings = {
   DEFAULT_SUMMARIZATION,
   EFFORT_LEVELS,
   POLICY_FIELDS,
+  COMPACTION_KEYS,
   applySummaryEffort,
+  describeTargets,
+  planModelPolicies,
+  planTargetPolicy,
+  policySetFor,
   buildOverride,
+  collectTargets,
   effectiveSettings,
   live,
   readSettings,
@@ -708,7 +944,15 @@ export async function apply(ctx, config = {}) {
   if (typeof ctx.on === 'function') {
     ctx.effect(() => ctx.on('llm/stream', applySummaryEffort), 'compaction-policy: summary thinking level');
   }
-  const result = await sync({ patchPath, presets, policy, logger: ctx.logger });
+  // The routed models decide which set each one gets. The catalog is optional:
+  // a composition without `llm` keeps the single top-level policy.
+  let targets = [];
+  try {
+    targets = await collectTargets(await waitForService(ctx, 'llm'));
+  } catch (error) {
+    ctx.logger?.debug?.('compaction-policy: model catalog unavailable: ' + String(error?.message ?? error));
+  }
+  const result = await sync({ patchPath, presets, policy, targets, logger: ctx.logger });
   // Refresh the page's coverage summary in place, without ever adding a file for
   // someone who never opened it.
   if (existsSync(settingsFile(patchPath))) {

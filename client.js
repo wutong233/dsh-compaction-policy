@@ -30,9 +30,16 @@ window.__ModuleLoader__.load({
      * reads them.
      */
     var FIELDS = [
-      { key: 'thresholdRatio', group: 'timing', kind: 'ratio', min: 1, max: 100 },
+      // One boundary and one pair per side: a model whose context window
+      // reaches the boundary takes the large pair, anything smaller the small
+      // pair. Only the routed models get an entry; unlisted ones keep the
+      // small pair as the preset default.
+      { key: 'splitAtTokens', group: 'split', kind: 'integer', min: 1 },
+      { key: 'thresholdRatio', group: 'small', kind: 'ratio', min: 1, max: 100 },
+      { key: 'retainTokens', group: 'small', kind: 'integer', min: 0 },
+      { key: 'thresholdRatioLarge', group: 'large', kind: 'ratio', min: 1, max: 100 },
+      { key: 'retainTokensLarge', group: 'large', kind: 'integer', min: 0 },
       { key: 'headroomTokens', group: 'timing', kind: 'integer', min: 0 },
-      { key: 'retainTokens', group: 'retention', kind: 'integer', min: 0 },
       { key: 'maxTokens', group: 'retention', kind: 'integer', min: 1 },
       { key: 'compactionRetries', group: 'retries', kind: 'integer', min: 0 },
       { key: 'maxOverflowRetries', group: 'retries', kind: 'integer', min: 0 },
@@ -45,7 +52,7 @@ window.__ModuleLoader__.load({
       { key: 'reasoningEffort', scope: 'summarization', group: 'route', kind: 'choice', choices: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
     ];
 
-    var GROUPS = ['timing', 'retention', 'retries', 'behaviour', 'route'];
+    var GROUPS = ['split', 'small', 'large', 'timing', 'retention', 'retries', 'behaviour', 'route'];
 
     /** English copy. */
     var en = {
@@ -70,19 +77,31 @@ window.__ModuleLoader__.load({
       percent: '%',
       toggleOn: 'On',
       toggleOff: 'Off',
+      'group.split': 'Context window boundary',
+      'group.small': 'Below the boundary',
+      'group.large': 'At or above the boundary',
       'group.timing': 'When to compact',
       'group.retention': 'What to keep',
       'group.retries': 'Retries',
       'group.behaviour': 'Behaviour',
-      'field.thresholdRatio.label': 'Trigger at',
+      'field.splitAtTokens.label': 'Boundary (tokens)',
+      'field.splitAtTokens.hint':
+        'Models whose context window is at least this many tokens take the large set; smaller windows take the small set. A 512K model is configured with 512000.',
+      'field.thresholdRatio.label': 'Trigger at (small windows)',
       'field.thresholdRatio.hint':
-        'Share of the context window at which compaction starts. The default DSH value is 80%; lower compacts earlier and keeps replies cheaper.',
-      'field.headroomTokens.label': 'Headroom (tokens)',
-      'field.headroomTokens.hint':
-        'Tokens reserved on top of the routed output reservation, so a long reply never overflows right after a compaction.',
-      'field.retainTokens.label': 'Keep recent history (tokens)',
+        'Share of a small model’s context window at which compaction starts. The default DSH value is 80%; lower compacts earlier and keeps replies cheaper.',
+      'field.retainTokens.label': 'Keep recent history (small windows)',
       'field.retainTokens.hint':
-        'The newest messages kept verbatim. Everything older may be summarised; must stay below the trigger point.',
+        'Newest messages kept verbatim for a small model. Everything older may be summarised; the Host narrows it when the window is too small.',
+      'field.thresholdRatioLarge.label': 'Trigger at (large windows)',
+      'field.thresholdRatioLarge.hint':
+        'Share of a large model’s context window at which compaction starts. 38% of a 1M window is roughly 380K tokens.',
+      'field.retainTokensLarge.label': 'Keep recent history (large windows)',
+      'field.retainTokensLarge.hint':
+        'Newest messages kept verbatim for a large model. Larger windows can afford a much longer verbatim tail before summarising.',
+      'field.headroomTokens.label': 'Headroom (tokens, shared)',
+      'field.headroomTokens.hint':
+        'Tokens reserved on top of the routed output reservation, for both sets, so a long reply never overflows right after a compaction.',
       'field.maxTokens.label': 'Summary cap (tokens)',
       'field.maxTokens.hint': 'How long one generated summary may be.',
       'field.compactionRetries.label': 'Compaction retries',
@@ -124,7 +143,13 @@ window.__ModuleLoader__.load({
       'status.pinnedHint': 'This field is set in the profile patch, so it wins over this page. Remove it there to edit it here.',
       'status.lastRun': 'Last regeneration: {when}',
       'status.error': 'Last regeneration failed: {error}',
-      'formula': 'Trigger: min(W × {ratio}%, W − output − {headroom}) tokens per route.',
+      'formula.small': 'Below {boundary}: trigger at min(W × {ratio}%, W − output − {headroom}) tokens.',
+      'formula.large': 'At or above {boundary}: trigger at min(W × {ratio}%, W − output − {headroom}) tokens.',
+      'targets.title': 'Models on each set',
+      'targets.small': 'Small set: {list}',
+      'targets.large': 'Large set: {list}',
+      'targets.clamped': ' (narrowed for the window)',
+      'targets.empty': 'No model catalog was available; presets only carry the small-set defaults.',
     };
 
     /** Simplified Chinese copy. */
@@ -150,17 +175,30 @@ window.__ModuleLoader__.load({
       percent: '%',
       toggleOn: '开',
       toggleOff: '关',
+      'group.split': '上下文窗口分界',
+      'group.small': '低于分界',
+      'group.large': '达到或超过分界',
       'group.timing': '何时压缩',
       'group.retention': '保留什么',
       'group.retries': '重试',
       'group.behaviour': '行为',
-      'field.thresholdRatio.label': '触发阈值',
+      'field.splitAtTokens.label': '分界（token）',
+      'field.splitAtTokens.hint':
+        '上下文窗口达到这个 token 数的模型用「大窗口」那一套，小于它的用「小窗口」那一套。DSH 里 512K 模型写的就是 512000。',
+      'field.thresholdRatio.label': '触发阈值（小窗口）',
       'field.thresholdRatio.hint':
-        '上下文窗口用到多少比例时开始压缩。DSH 默认 80%；调低会更早压缩、回复更省。',
-      'field.headroomTokens.label': '预留余量（token）',
-      'field.headroomTokens.hint': '在路由输出预留之外再留出的空间，避免压缩后一条长回复立刻撑爆上下文。',
-      'field.retainTokens.label': '逐字保留最近历史（token）',
-      'field.retainTokens.hint': '最新这部分消息原样保留，更早的才可能被摘要；需小于触发点。',
+        '小窗口模型用到多少比例时开始压缩。DSH 默认 80%；调低会更早压缩、回复更省。',
+      'field.retainTokens.label': '逐字保留最近历史（小窗口）',
+      'field.retainTokens.hint':
+        '小窗口模型原样保留的最新消息。更早的才可能被摘要；窗口太小时插件会按窗口自动收窄。',
+      'field.thresholdRatioLarge.label': '触发阈值（大窗口）',
+      'field.thresholdRatioLarge.hint':
+        '大窗口模型用到多少比例时开始压缩。1M 窗口的 38% 约等于 38 万 token。',
+      'field.retainTokensLarge.label': '逐字保留最近历史（大窗口）',
+      'field.retainTokensLarge.hint':
+        '大窗口模型原样保留的最新消息。窗口越大，摘要前能逐字保留的历史越长。',
+      'field.headroomTokens.label': '预留余量（token，两套共用）',
+      'field.headroomTokens.hint': '在路由输出预留之外再留出的空间，两套策略共用，避免压缩后一条长回复立刻撑爆上下文。',
       'field.maxTokens.label': '摘要上限（token）',
       'field.maxTokens.hint': '单次生成的摘要最长多少 token。',
       'field.compactionRetries.label': '压缩重试次数',
@@ -200,7 +238,13 @@ window.__ModuleLoader__.load({
       'status.pinnedHint': '该字段在 profile patch 中显式设置，优先级高于本页；想在这里修改请先删掉那边的一行。',
       'status.lastRun': '上次生成：{when}',
       'status.error': '上次生成失败：{error}',
-      'formula': '触发点：每条路由 min(W × {ratio}%, W − 输出 − {headroom}) token。',
+      'formula.small': '小窗口（< {boundary}）：触发点 min(W × {ratio}%, W − 输出 − {headroom}) token。',
+      'formula.large': '大窗口（≥ {boundary}）：触发点 min(W × {ratio}%, W − 输出 − {headroom}) token。',
+      'targets.title': '各套覆盖的模型',
+      'targets.small': '小窗口那一套：{list}',
+      'targets.large': '大窗口那一套：{list}',
+      'targets.clamped': '（已按窗口收窄）',
+      'targets.empty': '没有读到模型目录；预设里只写入了小窗口那套默认值。',
     };
 
     /** Substitute `{name}` placeholders. */
@@ -710,6 +754,26 @@ window.__ModuleLoader__.load({
           );
         }
 
+        /** One line per policy set, naming the routed models it covers. */
+        function renderTargets() {
+          var targets = Array.isArray(state.targets) ? state.targets : [];
+          if (!targets.length) return h('p', { className: 'dcp-noteLine' }, t('targets.empty'));
+          var lines = [];
+          var bands = ['small', 'large'];
+          for (var b = 0; b < bands.length; b += 1) {
+            var band = bands[b];
+            var list = targets.filter(function (target) {
+              return target.band === band;
+            });
+            if (!list.length) continue;
+            var names = list.map(function (target) {
+              return target.provider + '/' + target.model + (target.clamped ? t('targets.clamped') : '');
+            });
+            lines.push(h('p', { className: 'dcp-noteLine' }, format(t('targets.' + band), { list: names.join(', ') })));
+          }
+          return h('div', null, h('p', { className: 'dcp-noteTitle' }, t('targets.title')), lines);
+        }
+
         var run = state.lastRun !== null && typeof state.lastRun === 'object' ? state.lastRun : {};
         var statusKind = status ? status.kind : dirty ? 'warn' : undefined;
         var statusText = status
@@ -777,11 +841,22 @@ window.__ModuleLoader__.load({
             h(
               'p',
               { className: 'dcp-noteLine' },
-              format(t('formula'), {
+              format(t('formula.small'), {
+                boundary: state.values.splitAtTokens,
                 ratio: Math.round(Number(state.values.thresholdRatio) * 100),
                 headroom: state.values.headroomTokens,
               }),
             ),
+            h(
+              'p',
+              { className: 'dcp-noteLine' },
+              format(t('formula.large'), {
+                boundary: state.values.splitAtTokens,
+                ratio: Math.round(Number(state.values.thresholdRatioLarge) * 100),
+                headroom: state.values.headroomTokens,
+              }),
+            ),
+            renderTargets(),
             h(
               'p',
               { className: 'dcp-noteLine' },

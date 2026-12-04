@@ -15,7 +15,7 @@
 从 GitHub 的版本标签安装到 desktop 配置：
 
 ```bash
-dsh plugin --profile desktop add github:wutong233/dsh-compaction-policy#v1.2.0
+dsh plugin --profile desktop add github:wutong233/dsh-compaction-policy#v1.3.0
 ```
 
 安装后重启 DeepSeek Harness。其他配置请将 `desktop` 替换为对应名称。如果插件没有加载，请检查配置目录的 `package.json` 中，`dsh.profile.bundles` 是否包含 `dsh-compaction-policy`。
@@ -43,9 +43,12 @@ DSH Web 应用会禁用宿主层的压缩插件，智能体实际使用的是各
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `thresholdRatio` | `38%` | 触发压缩的上下文窗口比例（DSH 原始默认值为 80%） |
-| `headroomTokens` | `65536` | 在路由输出预留之外额外保留的 token 数 |
-| `retainTokens` | `140000` | 逐字保留的最近历史 token 数；不与 `retainRatio` 同时使用 |
+| `splitAtTokens` | `512000` | 窗口分界：达到它的模型用**大窗口**那套，更小的用**小窗口**那套 |
+| `thresholdRatio` | `38%` | 小窗口触发压缩的上下文窗口比例（DSH 原始默认值为 80%） |
+| `retainTokens` | `140000` | 小窗口逐字保留的最近历史 token 数；不与 `retainRatio` 同时使用 |
+| `thresholdRatioLarge` | `38%` | 大窗口触发比例 |
+| `retainTokensLarge` | `140000` | 大窗口逐字保留的最近历史 token 数 |
+| `headroomTokens` | `65536` | 在路由输出预留之外额外保留的 token 数，两套共用 |
 | `maxTokens` | `24576` | 摘要输出的 token 上限 |
 | `compactionRetries` | `1` | 额外压缩重试次数 |
 | `maxOverflowRetries` | `1` | 上下文溢出后的恢复重试次数 |
@@ -55,7 +58,13 @@ DSH Web 应用会禁用宿主层的压缩插件，智能体实际使用的是各
 | `summarizationProvider` + `summarizationModel` | 空（使用会话路由） | 生成摘要的路由；两项需同时设置或同时留空 |
 | `summarization.reasoningEffort` | `high` | 仅用于摘要调用的思考强度；选择 `inherit` 时不发送该参数 |
 
-每条路由的触发阈值为 `T = floor(min(W × ratio, W − O − headroom))`。
+每条路由的触发阈值为 `T = floor(min(W × ratio, W − O − headroom))`，用哪一套由该路由自己的上下文窗口 `W` 决定。
+
+### 两套策略，一个分界
+
+模型窗口是按路由算的，一套固定的 `thresholdRatio` 没法同时适配 200K 和 1M 的路由：140000 个逐字保留 token 对前者已经超过触发点，对后者又远远不够。所以插件在每次启动和每次保存时，通过 `llm` 服务枚举每个路由模型及其窗口（`listProviders` → `listModels` → `resolveModelInfo`），把窗口达到 `splitAtTokens` 的模型连同大窗口那套写进 `compaction-basic` 的 `modelPolicies`；低于分界的模型继承顶层（小窗口）那套。
+
+`compaction-basic` 在逐字保留量不小于触发点时会拒绝加载整个预设，所以某个模型上越界的值会被收窄到 `触发点 − 1`，并在页面上标出。离线或响应慢的 provider 会被跳过，不会阻塞启动；此时补丁里只写小窗口那套。
 
 摘要思考强度不是 `compaction-basic` 字段：插件通过 `llm/stream` 钩子仅修改标记为 `purpose: 'compaction'` 的调用，其他请求保留原有设置。如果摘要模型不支持所选强度，压缩错误会指出模型和强度；可以换一个强度、指定支持该强度的摘要路由，或选择 `inherit`。
 
@@ -80,7 +89,11 @@ DSH Web 应用会禁用宿主层的压缩插件，智能体实际使用的是各
     enabled: true                                  # false 时不修改补丁
     presets: [standard, ptc, minimal, cordis]      # 可只选择部分预设
     policy:
-      thresholdRatio: 0.38                         # 页面会将此项显示为已锁定
+      splitAtTokens: 512000                        # 窗口分界：低于它用小窗口那套，达到它用大窗口那套
+      thresholdRatio: 0.38                         # 小窗口触发比例（页面会将此项显示为已锁定）
+      retainTokens: 140000                         # 小窗口逐字保留量
+      thresholdRatioLarge: 0.30                    # 大窗口触发比例
+      retainTokensLarge: 300000                    # 大窗口逐字保留量
     summarization:
       reasoningEffort: medium                      # 也可固定；'' 表示不发送强度
 ```

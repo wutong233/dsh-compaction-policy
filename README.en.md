@@ -49,9 +49,12 @@ its default, and a per-field reset:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `thresholdRatio` | `38 %` | Share of the context window that triggers compaction (stock DSH: 80 %) |
-| `headroomTokens` | `65536` | Safety headroom beyond the routed output reservation |
-| `retainTokens` | `140000` | Recent history kept verbatim (never combined with `retainRatio`) |
+| `splitAtTokens` | `512000` | Window boundary: a model at or above it takes the **large** pair, a smaller one the **small** pair |
+| `thresholdRatio` | `38 %` | Small-window share of the context window that triggers compaction (stock DSH: 80 %) |
+| `retainTokens` | `140000` | Small-window recent history kept verbatim (never combined with `retainRatio`) |
+| `thresholdRatioLarge` | `38 %` | Large-window trigger share |
+| `retainTokensLarge` | `140000` | Large-window recent history kept verbatim |
+| `headroomTokens` | `65536` | Safety headroom beyond the routed output reservation, shared by both pairs |
 | `maxTokens` | `24576` | Summary output cap |
 | `compactionRetries` | `1` | Extra compaction attempts |
 | `maxOverflowRetries` | `1` | Recovery retries after a context overflow |
@@ -61,7 +64,24 @@ its default, and a per-field reset:
 | `summarizationProvider` + `summarizationModel` | empty (the session's route) | Route that writes the summary; set together or not at all |
 | `summarization.reasoningEffort` | `high` | Thinking level sent with the summary call only (`inherit` sends none) |
 
-Trigger: `T = floor(min(W × ratio, W − O − headroom))` per route.
+Trigger: `T = floor(min(W × ratio, W − O − headroom))` per route, with the
+pair chosen by that route's own context window `W`.
+
+### Two sets, one boundary
+
+A model's context window is per route, so one static `thresholdRatio` cannot fit
+both a 200K and a 1M route: 140000 verbatim tokens sit above the trigger of the
+first and far below the second. On every start and every save this plugin asks
+the `llm` registry for each routed model and its window
+(`listProviders` → `listModels` → `resolveModelInfo`), then writes the models at
+or above `splitAtTokens` into `compaction-basic`'s `modelPolicies` with the large
+pair. Models below the boundary inherit the top-level (small) pair.
+
+Compaction-basic refuses to load a preset whose retained tail exceeds the
+trigger, so any value that would cross that line for a given model is narrowed
+to `trigger − 1` and reported in the page. A provider that is offline or slow is
+skipped rather than blocking the start; the patch then carries the small pair
+alone.
 
 The thinking level is the one setting that is not a `compaction-basic` field:
 DSH has no config key for it, so the plugin applies it through the `llm/stream`
@@ -113,7 +133,11 @@ row form for anyone who wants to pin a value or switch the plugin off in YAML:
     enabled: true                                  # false leaves the patch untouched
     presets: [standard, ptc, minimal, cordis]      # subset to cover fewer presets
     policy:
-      thresholdRatio: 0.38                         # a pinned field; the page shows it locked
+      splitAtTokens: 512000                        # window boundary: small pair below, large pair above
+      thresholdRatio: 0.38                         # small-window trigger (a pinned field; the page shows it locked)
+      retainTokens: 140000                         # small-window verbatim tail
+      thresholdRatioLarge: 0.30                    # large-window trigger
+      retainTokensLarge: 300000                    # large-window verbatim tail
     summarization:
       reasoningEffort: medium                      # also pinnable; `''` means "send none"
 ```
@@ -139,7 +163,7 @@ is harmless.
 Install the tagged release from GitHub into the desktop profile:
 
 ```bash
-dsh plugin --profile desktop add github:wutong233/dsh-compaction-policy#v1.2.0
+dsh plugin --profile desktop add github:wutong233/dsh-compaction-policy#v1.3.0
 ```
 
 Restart DeepSeek Harness after installation. For another profile, replace
